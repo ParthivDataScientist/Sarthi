@@ -1,0 +1,178 @@
+"""FastAPI application for SAARTHI Unified Extraction Engine (Article Extraction)."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
+
+from app.config import Settings, get_settings
+from app.db import Database
+from app.extraction.adapters.article import ArticleExtractionAdapter
+from app.extraction.errors import ExtractionError
+from app.extraction.fetcher import ArticleFetcher
+from app.extraction.models import (
+    CanonicalDocument,
+    DocumentElementsResponse,
+    ExtractArticleRequest,
+    ExtractJobResponse,
+)
+from app.extraction.repository import DocumentRepository
+from app.extraction.service import ExtractionService
+from app.extraction.storage import RawSnapshotStore
+from app.observability import ExtractionMetrics, configure_logging
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    db: Database | None = None,
+    fetcher: ArticleFetcher | None = None,
+) -> FastAPI:
+    cfg = settings or get_settings()
+    configure_logging(cfg.log_level)
+
+    database = db or Database(cfg.database_url, min_size=cfg.db_pool_min, max_size=cfg.db_pool_max)
+    metrics = ExtractionMetrics()
+    article_fetcher = fetcher or ArticleFetcher(cfg)
+    adapter = ArticleExtractionAdapter(cfg, article_fetcher, metrics=metrics)
+    repository = DocumentRepository(database, cfg)
+    snapshot_store = RawSnapshotStore(cfg.raw_storage_dir)
+    service = ExtractionService(
+        settings=cfg,
+        adapter=adapter,
+        repository=repository,
+        snapshot_store=snapshot_store,
+        metrics=metrics,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        database.open()
+        try:
+            yield
+        finally:
+            await article_fetcher.aclose()
+            database.close()
+
+    app = FastAPI(
+        title="SAARTHI Unified Extraction Engine",
+        version=cfg.extractor_code_version,
+        description="Industry-independent article extraction service feeding SAARTHI's PostgreSQL knowledge base.",
+        lifespan=lifespan,
+    )
+
+    app.state.settings = cfg
+    app.state.db = database
+    app.state.metrics = metrics
+    app.state.service = service
+
+    @app.exception_handler(ExtractionError)
+    async def extraction_error_handler(_request: Request, exc: ExtractionError) -> JSONResponse:
+        status_code = status.HTTP_400_BAD_REQUEST
+        if exc.code.value == "DATABASE_ERROR":
+            status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        elif exc.code.value in ("NETWORK_ERROR", "FETCH_TIMEOUT", "BROWSER_RENDERING_ERROR"):
+            status_code = status.HTTP_502_BAD_GATEWAY
+        return JSONResponse(status_code=status_code, content={"error": exc.to_dict()})
+
+    @app.get("/health", tags=["system"])
+    def health() -> dict[str, Any]:
+        db_ok = database.ping()
+        return {"status": "ok" if db_ok else "degraded", "database": db_ok}
+
+    @app.get("/api/v1/metrics", tags=["system"])
+    def get_metrics() -> dict[str, Any]:
+        return metrics.snapshot()
+
+    @app.post(
+        "/api/v1/extract/article",
+        response_model=ExtractJobResponse,
+        tags=["extraction"],
+    )
+    async def extract_article(
+        body: ExtractArticleRequest,
+        background_tasks: BackgroundTasks,
+        response: Response,
+    ) -> ExtractJobResponse:
+        job = service.enqueue_article(str(body.url), body.options)
+        job_id = int(job["id"])
+
+        if body.options.sync:
+            result = await service.run_job(job_id)
+            response.status_code = status.HTTP_200_OK
+            return result
+
+        background_tasks.add_task(service.run_job, job_id)
+        response.status_code = status.HTTP_202_ACCEPTED
+        return service.get_job_status(job_id) or ExtractJobResponse(
+            job_id=job_id,
+            status=job["status"],
+            kind=job["kind"],
+            url=str(body.url),
+            attempts=job["attempts"],
+            max_attempts=job["max_attempts"],
+            created_at=job["created_at"],
+            finished_at=job.get("finished_at"),
+        )
+
+    @app.get(
+        "/api/v1/extract/status/{job_id}",
+        response_model=ExtractJobResponse,
+        tags=["extraction"],
+    )
+    def extract_status(job_id: int) -> ExtractJobResponse:
+        result = service.get_job_status(job_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found.")
+        return result
+
+    @app.post(
+        "/api/v1/extract/retry/{job_id}",
+        response_model=ExtractJobResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["extraction"],
+    )
+    def retry_job(job_id: int, background_tasks: BackgroundTasks) -> ExtractJobResponse:
+        existing = service.get_job_status(job_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Job {job_id} not found.")
+        if existing.status != "dead":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Job {job_id} has status '{existing.status}'. Only dead jobs can be manually retried.",
+            )
+        requeued = service.requeue_failed_job(job_id)
+        if requeued is None:
+            raise HTTPException(status_code=409, detail=f"Job {job_id} could not be requeued.")
+        background_tasks.add_task(service.run_job, job_id)
+        return service.get_job_status(job_id) or existing
+
+    @app.get(
+        "/api/v1/documents/{document_id}",
+        response_model=CanonicalDocument,
+        tags=["documents"],
+    )
+    def get_document(document_id: str) -> CanonicalDocument:
+        doc = service.get_document(document_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Document {document_id} not found.")
+        return doc
+
+    @app.get(
+        "/api/v1/documents/{document_id}/elements",
+        response_model=DocumentElementsResponse,
+        tags=["documents"],
+    )
+    def get_document_elements(document_id: str) -> DocumentElementsResponse:
+        elems = service.get_document_elements(document_id)
+        if elems is None:
+            raise HTTPException(status_code=404, detail=f"Document {document_id} not found.")
+        return elems
+
+    return app
+
+
+app = create_app()
