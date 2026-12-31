@@ -49,7 +49,39 @@ class ProvenanceSource(str, Enum):
     HTML_META = "html_meta"
     TRAFILATURA = "trafilatura"
     CUSTOM_PARSER = "custom_parser"
+    RSS = "rss"
+    ATOM = "atom"
+    JATS = "jats"
+    XML = "xml"
     INFERRED = "inferred"
+
+
+class EnrichmentStatus(str, Enum):
+    """Tracks article enrichment independently of RSS signal extraction status."""
+
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+    PENDING = "PENDING"
+    IN_PROGRESS = "IN_PROGRESS"
+    SUCCEEDED = "SUCCEEDED"
+    PARTIAL = "PARTIAL"
+    FAILED = "FAILED"
+
+
+class EnrichmentInfo(BaseModel):
+    """Links an extracted RSS signal to its enriched full-article CanonicalDocument."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: EnrichmentStatus = EnrichmentStatus.PENDING
+    content_class: str = "unknown"
+    target_url: str | None = None
+    enriched_document_id: str | None = None
+    enriched_version_no: int | None = None
+    attempts: int = 0
+    error_code: str | None = None
+    error_message: str | None = None
+    enriched_at: datetime | None = None
+    reused_existing: bool = False
 
 
 class SourceInfo(BaseModel):
@@ -203,3 +235,98 @@ class DocumentElementsResponse(BaseModel):
     version_no: int
     element_count: int
     elements: list[ContentElement]
+
+
+# ---------------------------------------------------------------------------
+# XML / Feed Batch API schemas (separate from article contract for compatibility)
+# ---------------------------------------------------------------------------
+
+class ExtractXmlOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    force_refresh: bool = False
+    license_code: str | None = None
+    enrich_articles: bool | None = Field(
+        default=None,
+        description="Override automatic full-article enrichment for RSS items. Defaults to server config.",
+    )
+    sync: bool = Field(
+        default=True,
+        description="When true, executes inline and returns the completed batch result. When false, queues in ops.jobs.",
+    )
+
+
+class ExtractXmlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: HttpUrl
+    options: ExtractXmlOptions = Field(default_factory=ExtractXmlOptions)
+
+
+class XmlBatchItemSummary(BaseModel):
+    document_id: str | None = Field(
+        default=None,
+        description="Identifier of the persisted RSS/XML document.",
+    )
+    canonical_url: str | None = Field(
+        default=None,
+        description="Normalized canonical URL for the extracted item.",
+    )
+    version_no: int | None = Field(
+        default=None,
+        description="Current stored version number for the document.",
+    )
+    status: ExtractionStatus = Field(
+        description=(
+            "RSS/XML item extraction and validation status (independent of enrichment_status). "
+            "Short RSS descriptions are valid signals and typically report PARTIAL."
+        ),
+    )
+    enrichment_status: EnrichmentStatus | None = Field(
+        default=None,
+        description=(
+            "Status of extracting the linked webpage/article (independent of RSS extraction status). "
+            "A failed or NOT_APPLICABLE enrichment never fails the original RSS item."
+        ),
+    )
+    enriched_document_id: str | None = Field(
+        default=None,
+        description="Document ID of the enriched article (may match document_id when appended as a newer version).",
+    )
+    content_class: str | None = Field(
+        default=None,
+        description="Classified content category for the item (e.g. article, video, audio, promotional).",
+    )
+    error_code: str | None = Field(
+        default=None,
+        description="Error code if RSS/XML item extraction failed.",
+    )
+    error_message: str | None = Field(
+        default=None,
+        description="Human-readable error detail if RSS/XML item extraction failed.",
+    )
+
+
+class ExtractXmlResponse(BaseModel):
+    job_id: int
+    status: str
+    kind: str
+    url: str | None = None
+    detected_format: str | None = None
+    processed_count: int = 0
+    succeeded_count: int = 0
+    failed_count: int = 0
+    duplicate_count: int = 0
+    enrichment_succeeded_count: int = 0
+    enrichment_partial_count: int = 0
+    enrichment_failed_count: int = 0
+    enrichment_not_applicable_count: int = 0
+    enrichment_skipped_count: int = 0
+    items: list[XmlBatchItemSummary] = Field(default_factory=list)
+    discovered_urls: list[str] = Field(default_factory=list)
+    child_sitemaps: list[str] = Field(default_factory=list)
+    attempts: int
+    max_attempts: int
+    last_error_code: str | None = None
+    created_at: datetime
+    finished_at: datetime | None = None

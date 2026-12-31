@@ -18,10 +18,13 @@ from app.extraction.models import (
     DocumentElementsResponse,
     ExtractArticleRequest,
     ExtractJobResponse,
+    ExtractXmlRequest,
+    ExtractXmlResponse,
 )
 from app.extraction.repository import DocumentRepository
 from app.extraction.service import ExtractionService
 from app.extraction.storage import RawSnapshotStore
+from app.extraction.xml.security import XmlFetcher
 from app.observability import ExtractionMetrics, configure_logging
 
 
@@ -30,6 +33,7 @@ def create_app(
     *,
     db: Database | None = None,
     fetcher: ArticleFetcher | None = None,
+    xml_fetcher: XmlFetcher | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
@@ -37,6 +41,7 @@ def create_app(
     database = db or Database(cfg.database_url, min_size=cfg.db_pool_min, max_size=cfg.db_pool_max)
     metrics = ExtractionMetrics()
     article_fetcher = fetcher or ArticleFetcher(cfg)
+    feed_xml_fetcher = xml_fetcher or XmlFetcher(cfg)
     adapter = ArticleExtractionAdapter(cfg, article_fetcher, metrics=metrics)
     repository = DocumentRepository(database, cfg)
     snapshot_store = RawSnapshotStore(cfg.raw_storage_dir)
@@ -46,6 +51,7 @@ def create_app(
         repository=repository,
         snapshot_store=snapshot_store,
         metrics=metrics,
+        xml_fetcher=feed_xml_fetcher,
     )
 
     @asynccontextmanager
@@ -55,6 +61,7 @@ def create_app(
             yield
         finally:
             await article_fetcher.aclose()
+            await feed_xml_fetcher.aclose()
             database.close()
 
     app = FastAPI(
@@ -117,6 +124,60 @@ def create_app(
             created_at=job["created_at"],
             finished_at=job.get("finished_at"),
         )
+
+    @app.post(
+        "/api/v1/extract/xml",
+        response_model=ExtractXmlResponse,
+        tags=["extraction"],
+    )
+    async def extract_xml(
+        body: ExtractXmlRequest,
+        background_tasks: BackgroundTasks,
+        response: Response,
+    ) -> ExtractXmlResponse:
+        job = service.enqueue_xml(str(body.url), body.options)
+        job_id = int(job["id"])
+
+        if body.options.sync:
+            result = await service.run_xml_job(job_id)
+            response.status_code = status.HTTP_200_OK
+            return result
+
+        background_tasks.add_task(service.run_xml_job, job_id)
+        response.status_code = status.HTTP_202_ACCEPTED
+        return ExtractXmlResponse(
+            job_id=job_id,
+            status=job["status"],
+            kind=job["kind"],
+            url=str(body.url),
+            attempts=job["attempts"],
+            max_attempts=job["max_attempts"],
+            created_at=job["created_at"],
+            finished_at=job.get("finished_at"),
+        )
+
+    @app.post(
+        "/api/v1/extract/rss",
+        response_model=ExtractXmlResponse,
+        deprecated=True,
+        tags=["extraction"],
+    )
+    async def extract_rss(
+        body: ExtractXmlRequest,
+        background_tasks: BackgroundTasks,
+        response: Response,
+    ) -> ExtractXmlResponse:
+        return await extract_xml(body, background_tasks, response)
+
+    @app.post(
+        "/api/v1/extract/rss/{document_id}/enrich",
+        tags=["extraction"],
+    )
+    async def retry_rss_enrichment(document_id: str) -> dict[str, Any]:
+        result = await service.retry_rss_enrichment(document_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"Document {document_id} not found.")
+        return result
 
     @app.get(
         "/api/v1/extract/status/{job_id}",

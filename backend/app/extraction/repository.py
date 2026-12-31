@@ -46,7 +46,9 @@ class DocumentRepository:
         url: str,
         idempotency_key: str,
         options: dict[str, Any],
+        kind: str | None = None,
     ) -> dict[str, Any]:
+        job_kind = kind or self.JOB_KIND
         payload = {"url": url, "options": options}
         try:
             with self._db.connection() as conn:
@@ -59,7 +61,7 @@ class DocumentRepository:
                         do update set payload = ops.jobs.payload
                         returning *
                         """,
-                        (self.JOB_KIND, Jsonb(payload), idempotency_key, self._settings.max_job_attempts),
+                        (job_kind, Jsonb(payload), idempotency_key, self._settings.max_job_attempts),
                     )
                     row = cur.fetchone()
                 conn.commit()
@@ -209,6 +211,96 @@ class DocumentRepository:
                     current_version_no=row["version_no"],
                     current_clean_sha256=row["clean_sha256"],
                 )
+
+    def find_existing_by_rss_guid(self, guid: str) -> ExistingDocumentRecord | None:
+        """Look up an existing RSS document by its original <guid> value."""
+        if not guid or not guid.strip():
+            return None
+        with self._db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select d.id, d.canonical_url, v.version_no, v.clean_sha256
+                    from global.extraction_outputs eo
+                    join global.document_versions v on v.run_id = eo.run_id
+                    join global.documents d on d.id = v.document_id
+                    where eo.output->'metadata'->'structured_metadata'->'rss'->>'guid' = %s
+                    order by v.fetched_at asc
+                    limit 1
+                    """,
+                    (guid.strip(),),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return ExistingDocumentRecord(
+                    document_id=str(row["id"]),
+                    canonical_url=row["canonical_url"],
+                    current_version_no=row["version_no"],
+                    current_clean_sha256=row["clean_sha256"],
+                )
+
+    def get_rss_item_state(self, document_id: str) -> dict[str, Any] | None:
+        """Return latest stored RSS version metadata and whether an enriched article version exists."""
+        with self._db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select v.version_no,
+                           v.clean_sha256,
+                           eo.output->'metadata'->'structured_metadata'->'enrichment' as enrichment
+                    from global.document_versions v
+                    join global.extraction_outputs eo on eo.run_id = v.run_id
+                    where v.document_id = %s
+                      and eo.output->>'document_type' = 'rss_item'
+                    order by v.version_no desc
+                    limit 1
+                    """,
+                    (document_id,),
+                )
+                rss_row = cur.fetchone()
+
+                cur.execute(
+                    """
+                    select exists (
+                        select 1
+                        from global.document_versions v
+                        join global.extraction_outputs eo on eo.run_id = v.run_id
+                        where v.document_id = %s
+                          and eo.output->>'document_type' = 'article'
+                          and eo.output->'extraction'->>'status' in ('SUCCESS', 'PARTIAL')
+                    ) as has_article
+                    """,
+                    (document_id,),
+                )
+                has_article = bool((cur.fetchone() or {}).get("has_article"))
+
+                if not rss_row and not has_article:
+                    return None
+                return {
+                    "rss_version_no": rss_row["version_no"] if rss_row else None,
+                    "rss_clean_sha256": rss_row["clean_sha256"] if rss_row else None,
+                    "enrichment": rss_row["enrichment"] if rss_row else None,
+                    "has_article_version": has_article,
+                }
+
+    def update_extraction_output(self, document_id: str, doc: CanonicalDocument) -> None:
+        """Persist updated canonical JSON metadata (e.g. enrichment status) without altering clean_text."""
+        envelope = doc.model_dump(mode="json")
+        with self._db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    update global.extraction_outputs eo
+                    set output = %s
+                    from global.document_versions v
+                    where eo.run_id = v.run_id
+                      and v.document_id = %s
+                      and eo.output->>'document_type' = 'rss_item'
+                    """,
+                    (Jsonb(envelope), document_id),
+                )
+            conn.commit()
 
     def find_existing_by_hash(self, content_sha256: str, *, exclude_document_id: str | None = None) -> ExistingDocumentRecord | None:
         with self._db.connection() as conn:

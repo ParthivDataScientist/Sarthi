@@ -8,13 +8,13 @@ from typing import Any
 from app.config import Settings
 from app.extraction.base import ExtractionAdapter
 from app.extraction.errors import ExtractionError
-from app.extraction.extractor import ArticleExtractor
+from app.extraction.html.extractor import ArticleExtractor
 from app.extraction.fetcher import ArticleFetcher, FetchResult
 from app.extraction.language import LanguageDetector
-from app.extraction.metadata import MetadataExtractor
+from app.extraction.html.metadata import MetadataExtractor
 from app.extraction.models import CanonicalDocument, DocumentType
 from app.extraction.normalizer import DocumentNormalizer
-from app.extraction.parser import ArticleParser
+from app.extraction.html.parser import ArticleParser
 from app.extraction.validator import DocumentValidator
 from app.observability import ExtractionMetrics
 

@@ -23,7 +23,7 @@ BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
 )
 
 # Tracking parameters stripped during canonical URL normalization.
-TRACKING_PARAM_PREFIXES: tuple[str, ...] = ("utm_", "ga_", "mc_", "fbclid", "gclid", "ref_src")
+TRACKING_PARAM_PREFIXES: tuple[str, ...] = ("utm_", "ga_", "mc_", "at_", "fbclid", "gclid", "ref_src")
 TRACKING_PARAMS: frozenset[str] = frozenset(
     {"fbclid", "gclid", "dclid", "msclkid", "yclid", "twclid", "igshid", "spm", "_hsenc", "_hsmi"}
 )

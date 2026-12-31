@@ -10,13 +10,13 @@ from app.config import Settings
 from app.extraction.adapters.article import ArticleExtractionAdapter
 from app.extraction.dedup import DedupDecisionKind, DuplicateDetector, ExistingDocumentRecord
 from app.extraction.errors import ExtractionError, ExtractionErrorCode
-from app.extraction.extractor import ArticleExtractor
+from app.extraction.html.extractor import ArticleExtractor
 from app.extraction.fetcher import ArticleFetcher
 from app.extraction.language import LanguageDetector
-from app.extraction.metadata import MetadataExtractor
+from app.extraction.html.metadata import MetadataExtractor
 from app.extraction.models import ElementType, ExtractionStatus, ProvenanceSource
 from app.extraction.normalizer import DocumentNormalizer, compute_content_sha256
-from app.extraction.parser import ArticleParser
+from app.extraction.html.parser import ArticleParser
 from app.extraction.url_security import extract_domain, normalize_url, validate_url
 from app.extraction.validator import DocumentValidator
 

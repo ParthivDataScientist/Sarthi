@@ -57,6 +57,17 @@ class Settings(BaseSettings):
     # Language detection
     language_detector: Literal["py3langid", "fasttext"] = "py3langid"
 
+    # XML extraction security & limits
+    xml_max_bytes: int = Field(default=5 * 1024 * 1024, gt=1024)
+    xml_max_depth: int = Field(default=64, ge=4, le=256)
+    xml_max_elements: int = Field(default=50_000, ge=100)
+    xml_max_items_per_feed: int = Field(default=500, ge=1)
+
+    # RSS automatic article enrichment
+    rss_enrichment_enabled: bool = True
+    rss_enrichment_concurrency: int = Field(default=3, ge=1, le=20)
+    rss_enrichment_max_items: int = Field(default=50, ge=1, le=500)
+
     # Security: allow private/loopback IPs only in automated tests with explicit override
     allow_private_ips: bool = False
 

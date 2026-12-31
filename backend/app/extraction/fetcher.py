@@ -39,13 +39,27 @@ class FetchResult:
     duration_ms: float
 
 
+DEFAULT_ACCEPT_HEADER = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"
+
+
 class ArticleFetcher:
     """Fetches article HTML safely with SSRF checks, size limits, and retry logic."""
 
-    def __init__(self, settings: Settings, *, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        client: httpx.AsyncClient | None = None,
+        allowed_content_types: tuple[str, ...] = ALLOWED_CONTENT_TYPES,
+        accept_header: str = DEFAULT_ACCEPT_HEADER,
+        default_content_type: str = "text/html",
+    ) -> None:
         self._settings = settings
         self._external_client = client
         self._owned_client: httpx.AsyncClient | None = None
+        self._allowed_content_types = allowed_content_types
+        self._accept_header = accept_header
+        self._default_content_type = default_content_type
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._external_client is not None:
@@ -62,7 +76,7 @@ class ArticleFetcher:
                 follow_redirects=False,  # Manual redirect loop for SSRF validation on every hop.
                 headers={
                     "User-Agent": self._settings.http_user_agent,
-                    "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                    "Accept": self._accept_header,
                     "Accept-Language": "en-US,en;q=0.8",
                 },
             )
@@ -74,14 +88,14 @@ class ArticleFetcher:
 
     def _validate_content_type(self, content_type_header: str) -> str:
         media_type = content_type_header.split(";", 1)[0].strip().lower()
-        if media_type and not any(media_type == allowed for allowed in ALLOWED_CONTENT_TYPES):
+        if media_type and not any(media_type == allowed for allowed in self._allowed_content_types):
             raise ExtractionError(
                 ExtractionErrorCode.UNSUPPORTED_CONTENT_TYPE,
-                f"Unsupported content type '{media_type}'. Expected HTML.",
+                f"Unsupported content type '{media_type}'. Expected one of {self._allowed_content_types}.",
                 retryable=False,
                 details={"content_type": media_type},
             )
-        return media_type or "text/html"
+        return media_type or self._default_content_type
 
     async def fetch_httpx(self, url: str) -> FetchResult:
         """Stage 1: Fetch HTML via HTTPX with strict redirect SSRF checks and size limit."""
