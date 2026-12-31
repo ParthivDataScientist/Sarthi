@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response, status
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import JSONResponse
 
 from app.config import Settings, get_settings
@@ -18,9 +18,14 @@ from app.extraction.models import (
     DocumentElementsResponse,
     ExtractArticleRequest,
     ExtractJobResponse,
+    ExtractPdfOptions,
+    ExtractPdfRequest,
     ExtractXmlRequest,
     ExtractXmlResponse,
+    PdfProfile,
 )
+from app.extraction.pdf.adapter import PdfExtractionAdapter
+from app.extraction.pdf.security import PdfFetcher
 from app.extraction.repository import DocumentRepository
 from app.extraction.service import ExtractionService
 from app.extraction.storage import RawSnapshotStore
@@ -34,6 +39,7 @@ def create_app(
     db: Database | None = None,
     fetcher: ArticleFetcher | None = None,
     xml_fetcher: XmlFetcher | None = None,
+    pdf_fetcher: PdfFetcher | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
@@ -42,6 +48,7 @@ def create_app(
     metrics = ExtractionMetrics()
     article_fetcher = fetcher or ArticleFetcher(cfg)
     feed_xml_fetcher = xml_fetcher or XmlFetcher(cfg)
+    doc_pdf_fetcher = pdf_fetcher or PdfFetcher(cfg)
     adapter = ArticleExtractionAdapter(cfg, article_fetcher, metrics=metrics)
     repository = DocumentRepository(database, cfg)
     snapshot_store = RawSnapshotStore(cfg.raw_storage_dir)
@@ -52,6 +59,8 @@ def create_app(
         snapshot_store=snapshot_store,
         metrics=metrics,
         xml_fetcher=feed_xml_fetcher,
+        pdf_fetcher=doc_pdf_fetcher,
+        pdf_adapter=PdfExtractionAdapter(cfg),
     )
 
     @asynccontextmanager
@@ -62,6 +71,7 @@ def create_app(
         finally:
             await article_fetcher.aclose()
             await feed_xml_fetcher.aclose()
+            await doc_pdf_fetcher.aclose()
             database.close()
 
     app = FastAPI(
@@ -178,6 +188,87 @@ def create_app(
         if result is None:
             raise HTTPException(status_code=404, detail=f"Document {document_id} not found.")
         return result
+
+    @app.post(
+        "/api/v1/extract/pdf",
+        response_model=ExtractJobResponse,
+        tags=["extraction"],
+    )
+    async def extract_pdf_url(
+        body: ExtractPdfRequest,
+        background_tasks: BackgroundTasks,
+        response: Response,
+    ) -> ExtractJobResponse:
+        job = service.enqueue_pdf_url(str(body.url), body.options)
+        job_id = int(job["id"])
+
+        if body.options.sync:
+            result = await service.run_pdf_job(job_id)
+            response.status_code = status.HTTP_200_OK
+            return result
+
+        background_tasks.add_task(service.run_pdf_job, job_id)
+        response.status_code = status.HTTP_202_ACCEPTED
+        return service.get_job_status(job_id) or ExtractJobResponse(
+            job_id=job_id,
+            status=job["status"],
+            kind=job["kind"],
+            url=str(body.url),
+            attempts=job["attempts"],
+            max_attempts=job["max_attempts"],
+            created_at=job["created_at"],
+            finished_at=job.get("finished_at"),
+        )
+
+    @app.post(
+        "/api/v1/extract/pdf/upload",
+        response_model=ExtractJobResponse,
+        tags=["extraction"],
+    )
+    async def extract_pdf_upload(
+        background_tasks: BackgroundTasks,
+        response: Response,
+        file: UploadFile = File(...),
+        profile: PdfProfile = Form(PdfProfile.AUTO),
+        enable_ocr: bool | None = Form(None),
+        extract_tables: bool | None = Form(None),
+        force_refresh: bool = Form(False),
+        license_code: str | None = Form(None),
+        sync: bool = Form(True),
+    ) -> ExtractJobResponse:
+        raw_bytes = await file.read(cfg.pdf_max_bytes + 1)
+        options = ExtractPdfOptions(
+            profile=profile,
+            enable_ocr=enable_ocr,
+            extract_tables=extract_tables,
+            force_refresh=force_refresh,
+            license_code=license_code,
+            sync=sync,
+        )
+        job = service.enqueue_pdf_upload(
+            filename=file.filename or "document.pdf",
+            raw_bytes=raw_bytes,
+            options=options,
+        )
+        job_id = int(job["id"])
+
+        if sync:
+            result = await service.run_pdf_job(job_id)
+            response.status_code = status.HTTP_200_OK
+            return result
+
+        background_tasks.add_task(service.run_pdf_job, job_id)
+        response.status_code = status.HTTP_202_ACCEPTED
+        return service.get_job_status(job_id) or ExtractJobResponse(
+            job_id=job_id,
+            status=job["status"],
+            kind=job["kind"],
+            url=(job.get("payload") or {}).get("url"),
+            attempts=job["attempts"],
+            max_attempts=job["max_attempts"],
+            created_at=job["created_at"],
+            finished_at=job.get("finished_at"),
+        )
 
     @app.get(
         "/api/v1/extract/status/{job_id}",

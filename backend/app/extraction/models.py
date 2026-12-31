@@ -53,6 +53,9 @@ class ProvenanceSource(str, Enum):
     ATOM = "atom"
     JATS = "jats"
     XML = "xml"
+    PDF_METADATA = "pdf_metadata"
+    PDF_TEXT = "pdf_text"
+    PDF_OCR = "pdf_ocr"
     INFERRED = "inferred"
 
 
@@ -330,3 +333,40 @@ class ExtractXmlResponse(BaseModel):
     last_error_code: str | None = None
     created_at: datetime
     finished_at: datetime | None = None
+
+
+# ---------------------------------------------------------------------------
+# PDF Extraction API schemas (reuses ExtractJobResponse for job consistency)
+# ---------------------------------------------------------------------------
+
+class PdfProfile(str, Enum):
+    AUTO = "auto"
+    ARTICLE = "article"
+    RESEARCH_PAPER = "research_paper"
+
+
+class ExtractPdfOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    profile: PdfProfile = PdfProfile.AUTO
+    enable_ocr: bool | None = Field(
+        default=None,
+        description="Override selective OCR for scanned/low-text pages. Defaults to server config.",
+    )
+    extract_tables: bool | None = Field(
+        default=None,
+        description="Override selective table extraction via pdfplumber. Defaults to server config.",
+    )
+    force_refresh: bool = False
+    license_code: str | None = None
+    sync: bool = Field(
+        default=True,
+        description="When true, executes inline and returns the completed job result. When false, queues in ops.jobs.",
+    )
+
+
+class ExtractPdfRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: HttpUrl
+    options: ExtractPdfOptions = Field(default_factory=ExtractPdfOptions)

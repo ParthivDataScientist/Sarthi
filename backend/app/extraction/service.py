@@ -17,10 +17,15 @@ from app.extraction.models import (
     ExtractArticleOptions,
     ExtractJobResponse,
     ExtractionStatus,
+    ExtractPdfOptions,
     ExtractXmlOptions,
     ExtractXmlResponse,
+    PdfProfile,
     XmlBatchItemSummary,
 )
+from app.extraction.normalizer import compute_sha256_bytes
+from app.extraction.pdf.adapter import PdfExtractionAdapter
+from app.extraction.pdf.security import PdfFetcher, validate_pdf_bytes
 from app.extraction.repository import DocumentRepository
 from app.extraction.storage import RawSnapshotStore
 from app.extraction.url_security import extract_domain, normalize_url, validate_url
@@ -44,6 +49,7 @@ class ExtractionService:
     """High-level service used by FastAPI routes and background tasks."""
 
     XML_JOB_KIND = "extract_xml"
+    PDF_JOB_KIND = "extract_pdf"
 
     def __init__(
         self,
@@ -54,6 +60,8 @@ class ExtractionService:
         snapshot_store: RawSnapshotStore,
         metrics: ExtractionMetrics,
         xml_fetcher: XmlFetcher | None = None,
+        pdf_fetcher: PdfFetcher | None = None,
+        pdf_adapter: PdfExtractionAdapter | None = None,
     ) -> None:
         self._settings = settings
         self._adapter = adapter
@@ -61,6 +69,8 @@ class ExtractionService:
         self._snapshots = snapshot_store
         self._metrics = metrics
         self._xml_fetcher = xml_fetcher
+        self._pdf_fetcher = pdf_fetcher
+        self._pdf_adapter = pdf_adapter or PdfExtractionAdapter(settings)
         self._processing_version_id: str | None = None
 
     def _get_processing_version_id(self) -> str:
@@ -527,6 +537,168 @@ class ExtractionService:
             "rss_status": doc.extraction.status.value,
             "enrichment": info.model_dump(mode="json"),
         }
+
+    # ------------------------------------------------------------------
+    # PDF URL & Direct Upload Orchestration (single shared pipeline)
+    # ------------------------------------------------------------------
+
+    def enqueue_pdf_url(self, url: str, options: ExtractPdfOptions) -> dict:
+        validate_url(url, allow_private_ips=self._settings.allow_private_ips)
+        normalized = normalize_url(url)
+        idem_key = f"{normalized}:{uuid.uuid4().hex}" if options.force_refresh else normalized
+        opts = options.model_dump(mode="json")
+        opts["source_kind"] = "url"
+        return self._repo.create_or_get_job(
+            url=url,
+            idempotency_key=idem_key,
+            options=opts,
+            kind=self.PDF_JOB_KIND,
+        )
+
+    def enqueue_pdf_upload(
+        self,
+        *,
+        filename: str,
+        raw_bytes: bytes,
+        options: ExtractPdfOptions,
+    ) -> dict:
+        """Validate uploaded PDF bytes, store on disk (never in DB payload), and enqueue job."""
+        validate_pdf_bytes(raw_bytes, max_bytes=self._settings.pdf_max_bytes)
+        raw_sha256 = compute_sha256_bytes(raw_bytes)
+        raw_key = self._snapshots.save(
+            domain="upload.local",
+            raw_sha256=raw_sha256,
+            raw_bytes=raw_bytes,
+            extension="pdf",
+        )
+        safe_name = "".join(c if c.isalnum() or c in ".-_" else "_" for c in (filename or "document.pdf"))[:120]
+        synthetic_url = f"https://upload.local/pdf/{raw_sha256}/{safe_name}"
+        idem_key = f"{synthetic_url}:{uuid.uuid4().hex}" if options.force_refresh else synthetic_url
+        opts = options.model_dump(mode="json")
+        opts["source_kind"] = "upload"
+        opts["raw_object_key"] = raw_key
+        opts["filename"] = filename or "document.pdf"
+        opts["raw_sha256"] = raw_sha256
+        return self._repo.create_or_get_job(
+            url=synthetic_url,
+            idempotency_key=idem_key,
+            options=opts,
+            kind=self.PDF_JOB_KIND,
+        )
+
+    async def run_pdf_job(self, job_id: int) -> ExtractJobResponse:
+        started = time.perf_counter()
+        self._metrics.record_request()
+        job, token = self._repo.claim_specific_job(job_id)
+        payload = job.get("payload") or {}
+        url = str(payload.get("url") or "")
+        options = payload.get("options") or {}
+        source_kind = options.get("source_kind", "url")
+        license_code = options.get("license_code") or self._settings.default_license_code
+        raw_profile = options.get("profile") or PdfProfile.AUTO.value
+        profile = PdfProfile(raw_profile) if raw_profile in PdfProfile._value2member_map_ else PdfProfile.AUTO
+
+        doc: CanonicalDocument | None = None
+        error_code: str | None = None
+
+        try:
+            if source_kind == "upload":
+                raw_key = str(options.get("raw_object_key") or "")
+                if not raw_key:
+                    raise ExtractionError(
+                        ExtractionErrorCode.PARSING_ERROR,
+                        "Uploaded PDF job is missing raw_object_key reference.",
+                        retryable=False,
+                    )
+                raw_bytes = self._snapshots.load(raw_key)
+                filename = str(options.get("filename") or "document.pdf")
+                source_url = url
+            else:
+                if self._pdf_fetcher is None:
+                    raise ExtractionError(
+                        ExtractionErrorCode.EXTRACTION_FAILED,
+                        "PdfFetcher is not configured on ExtractionService.",
+                        retryable=False,
+                    )
+                fetch_result = await self._pdf_fetcher.fetch_httpx(url)
+                self._metrics.record_http_fetch(fetch_result.duration_ms)
+                raw_bytes = fetch_result.raw_bytes
+                validate_pdf_bytes(raw_bytes, max_bytes=self._settings.pdf_max_bytes)
+                raw_sha256 = compute_sha256_bytes(raw_bytes)
+                source_url = fetch_result.final_url
+                filename = None
+                raw_key = self._snapshots.save(
+                    domain=extract_domain(source_url),
+                    raw_sha256=raw_sha256,
+                    raw_bytes=raw_bytes,
+                    extension="pdf",
+                )
+
+            doc = self._pdf_adapter.extract_from_bytes(
+                source_url=source_url,
+                raw_bytes=raw_bytes,
+                profile=profile,
+                enable_ocr=options.get("enable_ocr"),
+                extract_tables=options.get("extract_tables"),
+                filename=filename,
+            )
+
+            if doc.extraction.status == ExtractionStatus.FAILED:
+                error_code = ExtractionErrorCode.INSUFFICIENT_CONTENT.value
+                doc.extraction.error_code = error_code
+                doc.extraction.error_message = "Extracted PDF content did not meet minimum threshold."
+            else:
+                existing_by_url = self._repo.find_existing_by_url(doc.source.canonical_url)
+                existing_by_hash = self._repo.find_existing_by_hash(
+                    doc.extraction.content_sha256 or "",
+                    exclude_document_id=existing_by_url.document_id if existing_by_url else None,
+                )
+                decision = DuplicateDetector.decide(
+                    existing_by_url=existing_by_url,
+                    existing_by_hash=existing_by_hash,
+                    content_sha256=doc.extraction.content_sha256 or "",
+                )
+                doc = self._repo.persist_document(
+                    doc=doc,
+                    decision=decision,
+                    raw_object_key=raw_key,
+                    job_id=job_id,
+                    processing_version_id=self._get_processing_version_id(),
+                    license_code=license_code,
+                )
+                if hasattr(self._repo, "update_job_result_meta"):
+                    self._repo.update_job_result_meta(
+                        job_id,
+                        document_id=doc.document_id,
+                        version_no=doc.extraction.version_no,
+                        extraction_status=doc.extraction.status.value,
+                    )
+
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            self._metrics.record_outcome(doc.extraction.status.value, duration_ms)
+            finished = self._repo.finish_job(job_id, token, error_code=error_code) or job
+            return self._build_job_response(finished, document=doc)
+
+        except ExtractionError as exc:
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            if exc.code == ExtractionErrorCode.DATABASE_ERROR:
+                self._metrics.record_db_failure()
+            self._metrics.record_outcome(ExtractionStatus.FAILED.value, duration_ms)
+            logger.warning(
+                "PDF extraction failed",
+                extra={"job_id": job_id, "url": url, "error_code": exc.code.value, "duration_ms": duration_ms},
+            )
+            finished = self._repo.finish_job(job_id, token, error_code=exc.code.value) or job
+            return self._build_job_response(finished, document=None)
+        except Exception as exc:
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            self._metrics.record_outcome(ExtractionStatus.FAILED.value, duration_ms)
+            logger.exception(
+                "Unexpected error during PDF extraction",
+                extra={"job_id": job_id, "url": url, "duration_ms": duration_ms},
+            )
+            finished = self._repo.finish_job(job_id, token, error_code=ExtractionErrorCode.EXTRACTION_FAILED.value) or job
+            return self._build_job_response(finished, document=None)
 
     def get_job_status(self, job_id: int) -> ExtractJobResponse | None:
         job = self._repo.get_job(job_id)

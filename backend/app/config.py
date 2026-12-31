@@ -68,6 +68,17 @@ class Settings(BaseSettings):
     rss_enrichment_concurrency: int = Field(default=3, ge=1, le=20)
     rss_enrichment_max_items: int = Field(default=50, ge=1, le=500)
 
+    # PDF extraction & selective OCR
+    pdf_max_bytes: int = Field(default=25 * 1024 * 1024, gt=1024)
+    pdf_max_pages: int = Field(default=300, ge=1, le=2000)
+    pdf_min_page_chars: int = Field(default=40, ge=0)
+    pdf_ocr_enabled: bool = True
+    pdf_ocr_dpi: int = Field(default=200, ge=72, le=400)
+    pdf_ocr_timeout_seconds: int = Field(default=30, ge=5, le=300)
+    pdf_ocr_language: str = "eng"
+    pdf_tesseract_cmd: str | None = None
+    pdf_table_extraction_enabled: bool = True
+
     # Security: allow private/loopback IPs only in automated tests with explicit override
     allow_private_ips: bool = False
 

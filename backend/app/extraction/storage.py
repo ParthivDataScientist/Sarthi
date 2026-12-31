@@ -28,3 +28,11 @@ class RawSnapshotStore:
         if not dest.exists():
             dest.write_bytes(raw_bytes)
         return object_key
+
+    def load(self, object_key: str) -> bytes:
+        """Read previously stored raw bytes by object key."""
+        dest = (self._base_dir / object_key).resolve()
+        base = self._base_dir.resolve()
+        if base not in dest.parents:
+            raise ValueError(f"Invalid snapshot object key: {object_key}")
+        return dest.read_bytes()
